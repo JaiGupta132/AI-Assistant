@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chat</title>
+<style>
+  :root { --bg:#f5f6f8; --panel:#fff; --text:#1c1e21; --muted:#6b7280; --user:#2563eb; --userText:#fff; --bot:#e9ebef; --border:#e2e4e9; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1115; --panel:#171a21; --text:#e8eaed; --muted:#9aa0a6; --user:#3b82f6; --userText:#fff; --bot:#232733; --border:#2a2f3a; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); display: flex; justify-content: center; }
+  .app { width: 100%; max-width: 760px; height: 100%; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 1.05rem; margin: 0; }
+  button { font: inherit; cursor: pointer; }
+  .ghost { background: none; border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 8px; }
+  #log { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: 82%; padding: 10px 14px; border-radius: 14px; line-height: 1.5; white-space: pre-wrap; word-wrap: break-word; }
+  .user { align-self: flex-end; background: var(--user); color: var(--userText); border-bottom-right-radius: 4px; }
+  .bot { align-self: flex-start; background: var(--bot); border-bottom-left-radius: 4px; }
+  .bot pre { background: rgba(0,0,0,.18); padding: 10px; border-radius: 8px; overflow-x: auto; margin: 8px 0; white-space: pre; }
+  .bot code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; }
+  .empty { margin: auto; color: var(--muted); text-align: center; }
+  form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--border); }
+  textarea { flex: 1; resize: none; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; max-height: 140px; }
+  textarea:focus { outline: 2px solid var(--user); outline-offset: -1px; }
+  #send { background: var(--user); color: var(--userText); border: 0; border-radius: 10px; padding: 0 18px; }
+  #send:disabled { opacity: .5; cursor: not-allowed; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header><h1>Chat</h1><button class="ghost" id="new">New chat</button></header>
+  <div id="log"></div>
+  <form id="form">
+    <textarea id="input" rows="1" placeholder="Type a message... (Enter to send, Shift+Enter for new line)"></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+</div>
+
+<script>
+const log = document.getElementById("log");
+const form = document.getElementById("form");
+const input = document.getElementById("input");
+const sendBtn = document.getElementById("send");
+const KEY = "chat-history-v1";
+let history = [];
+let busy = false;
+
+try { history = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { history = []; }
+function save() { try { localStorage.setItem(KEY, JSON.stringify(history)); } catch {} }
+
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+// Minimal, safe markdown: escape first, then format code blocks / inline code / bold.
+function render(text) {
+  let h = escapeHtml(text);
+  h = h.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, (_, c) => "<pre><code>" + c + "</code></pre>");
+  h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  h = h.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  return h;
+}
+
+function addBubble(role, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + (role === "user" ? "user" : "bot");
+  if (role === "user") el.textContent = text; else el.innerHTML = render(text);
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+function showAll() {
+  log.innerHTML = "";
+  if (!history.length) {
+    log.innerHTML = '<div class="empty">Say hi to start chatting.</div>';
+    return;
+  }
+  history.forEach(m => addBubble(m.role, m.content));
+}
+
+async function send(text) {
+  busy = true; sendBtn.disabled = true;
+  if (!history.length) log.innerHTML = "";
+  history.push({ role: "user", content: text });
+  addBubble("user", text);
+  const bubble = addBubble("assistant", "...");
+  let reply = "";
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: history.slice(-30) }),
+    });
+    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split("\n\n");
+      buf = parts.pop();
+      for (const part of parts) {
+        if (!part.startsWith("data: ")) continue;
+        const data = part.slice(6);
+        if (data === "[DONE]") continue;
+        const obj = JSON.parse(data);
+        if (obj.error) throw new Error(obj.error);
+        reply += obj.t;
+        bubble.innerHTML = render(reply);
+        log.scrollTop = log.scrollHeight;
+      }
+    }
+    history.push({ role: "assistant", content: reply || "(no response)" });
+  } catch (err) {
+    bubble.textContent = "Error: " + err.message;
+    history.pop(); // drop the unanswered user message so a retry stays consistent
+  } finally {
+    save(); busy = false; sendBtn.disabled = false; input.focus();
+  }
+}
+
+form.addEventListener("submit", e => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text || busy) return;
+  input.value = ""; input.style.height = "auto";
+  send(text);
+});
+input.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+});
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 140) + "px";
+});
+document.getElementById("new").addEventListener("click", () => {
+  if (busy) return;
+  history = []; save(); showAll();
+});
+
+showAll();
+</script>
+</body>
+</html>
